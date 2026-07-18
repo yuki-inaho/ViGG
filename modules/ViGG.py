@@ -38,7 +38,10 @@ class ViGG:
 
         # Generate PointClouds
         camera_intrinsic = o3d.camera.PinholeCameraIntrinsic()
-        camera_intrinsic.set_intrinsics(width = img0.shape[0], height = img0.shape[1], fx = intrinsics[0,0], fy = intrinsics[1,1], cx = intrinsics[0,2], cy = intrinsics[1,2])
+        height, width = img0.shape[:2]
+        camera_intrinsic.set_intrinsics(width=width, height=height,
+                                       fx=intrinsics[0, 0], fy=intrinsics[1, 1],
+                                       cx=intrinsics[0, 2], cy=intrinsics[1, 2])
         # Invalid depth with 65535 and 0 will be removed
         pc0 = o3d.geometry.PointCloud.create_from_depth_image(dep0, camera_intrinsic, depth_scale = 1000, depth_trunc = 65.535)
         pc1 = o3d.geometry.PointCloud.create_from_depth_image(dep1, camera_intrinsic, depth_scale = 1000, depth_trunc = 65.535)

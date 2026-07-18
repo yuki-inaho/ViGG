@@ -1,3 +1,10 @@
 .vscode
 result
 **/__pycache__
+
+# Local environments and generated RGB-D artifacts
+/.venv*/
+/outputs/
+/artifacts/
+*.ply
+*.npz

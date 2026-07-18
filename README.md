@@ -28,6 +28,9 @@ pip install -r requirements.txt
 "https://node1.chrischoy.org/data/publications/fcgf/2019-08-19_06-17-41.pth"  
 "https://node1.chrischoy.org/data/publications/fcgf/2019-07-31_19-37-00.pth"  
 
+For a CUDA 11.8 setup and the scale-free VGGT-prior RGB-D sequence registration
+workflow, see [docs/RGBD_VGGT_PRIOR.md](docs/RGBD_VGGT_PRIOR.md).
+
 ## Prepare 3DMatch/ScanNet Dataset
 We evaluate in 3DMatch and ScanNet datasets, using the same dataset procedure as in previous RGB-D registration studies including PointMBF, UR&R and BYOC.
 

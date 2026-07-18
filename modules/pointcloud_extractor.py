@@ -5,7 +5,9 @@ import numpy as np
 class PointCloudExtractor():
     def __init__(self, voxel_size, fcgf_model, device = "cuda"):
         self.voxel_size = voxel_size
-        self.fcgf = FCGFExtractor(self.voxel_size, fcgf_model, device = device)
+        self.fcgf_model = fcgf_model
+        self.device = device
+        self.fcgf = None
 
     def FPFH(self, pc):
         pc_down = pc.voxel_down_sample(self.voxel_size)
@@ -14,5 +16,9 @@ class PointCloudExtractor():
         return pc_down, np.asarray(pc_fpfh.data, np.float32).T
 
     def FCGF(self, pc):
+        if self.fcgf is None:
+            self.fcgf = FCGFExtractor(
+                self.voxel_size, self.fcgf_model, device=self.device
+            )
         pc_down, descriptors = self.fcgf.extract(pc)
         return pc_down, descriptors.detach().cpu().numpy()
