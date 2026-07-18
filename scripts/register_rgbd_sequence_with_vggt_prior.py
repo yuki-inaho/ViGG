@@ -50,6 +50,14 @@ def parse_args() -> argparse.Namespace:
             "become the stricter feature-selection prior."
         ),
     )
+    parser.add_argument(
+        "--initialize-pose-graph-from-rough",
+        action="store_true",
+        help=(
+            "Initialize pose-graph nodes from --rough-trajectory-npz instead of "
+            "the sequential RANSAC chain. RANSAC edges are still re-estimated."
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--frame-count", type=int, default=30)
     parser.add_argument("--depth-scale", type=float, default=0.001)
@@ -81,6 +89,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Optional strict 3-D residual gate against the selection-prior transform."
+        ),
+    )
+    parser.add_argument(
+        "--strict-prior-gates",
+        action="store_true",
+        help=(
+            "Reject a pair when epipolar or rough-trajectory gating leaves too "
+            "few matches instead of falling back to a looser candidate set."
         ),
     )
     parser.add_argument(
@@ -152,18 +168,26 @@ def load_vggt_poses(path: Path) -> Dict[str, np.ndarray]:
 
 def load_rough_trajectory_poses(path: Path) -> Dict[str, np.ndarray]:
     with np.load(path) as archive:
-        required = {"frame_stems", "optimized_frame_to_first"}
-        missing = required.difference(archive.files)
-        if missing:
-            raise KeyError(f"{path} is missing keys: {sorted(missing)}")
+        pose_keys = (
+            "optimized_frame_to_first",
+            "fitted_frame_to_first",
+            "gentle_cubic_frame_to_first",
+        )
+        pose_key = next((key for key in pose_keys if key in archive.files), None)
+        if pose_key is None:
+            raise KeyError(
+                f"{path} must contain frame_stems and one of {pose_keys}"
+            )
+        if "frame_stems" not in archive.files:
+            raise KeyError(f"{path} is missing frame_stems")
         stems = [str(value) for value in archive["frame_stems"]]
-        poses = np.asarray(archive["optimized_frame_to_first"], dtype=np.float64)
+        poses = np.asarray(archive[pose_key], dtype=np.float64)
     if poses.shape != (len(stems), 4, 4):
-        raise ValueError(f"Unexpected optimized_frame_to_first shape {poses.shape} in {path}")
+        raise ValueError(f"Unexpected {pose_key} shape {poses.shape} in {path}")
     if len(stems) != len(set(stems)) or not np.isfinite(poses).all():
         raise ValueError(f"Non-unique frame stems or non-finite trajectory in {path}")
     if not np.allclose(poses[:, 3, :], np.array([0.0, 0.0, 0.0, 1.0]), atol=1e-5):
-        raise ValueError(f"optimized_frame_to_first poses in {path} are not homogeneous")
+        raise ValueError(f"{pose_key} poses in {path} are not homogeneous")
     return dict(zip(stems, poses))
 
 
@@ -328,6 +352,11 @@ def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndar
     )
     epipolar = usable & (np.sqrt(sampson) <= args.epipolar_threshold_px)
     if int(epipolar.sum()) < args.min_matches:
+        if args.strict_prior_gates:
+            raise RuntimeError(
+                f"Only {int(epipolar.sum())} matches pass the epipolar prior; "
+                f"strict mode requires {args.min_matches}"
+            )
         candidate = usable
         candidate_mode = "score_and_depth_fallback"
     else:
@@ -345,6 +374,11 @@ def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndar
             candidate = gated
             candidate_mode += "_and_rough_3d"
         else:
+            if args.strict_prior_gates:
+                raise RuntimeError(
+                    f"Only {int(gated.sum())} matches pass the rough 3-D prior; "
+                    f"strict mode requires {args.min_matches}"
+                )
             candidate_mode += "_rough_3d_fallback"
     if int(candidate.sum()) < 3:
         raise RuntimeError(
@@ -571,6 +605,8 @@ def main() -> None:
         raise ValueError("--trajectory-3d-gate-m must be positive")
     if args.rough_pose_graph_weight < 0:
         raise ValueError("--rough-pose-graph-weight must be non-negative")
+    if args.initialize_pose_graph_from_rough and args.rough_trajectory_npz is None:
+        raise ValueError("--initialize-pose-graph-from-rough requires --rough-trajectory-npz")
     check_output_directory(args.output_dir, args.overwrite)
     intrinsics = load_intrinsics(args.session_dir)
     frames = sorted_frames(args.session_dir, args.frame_count)
@@ -589,7 +625,7 @@ def main() -> None:
                 "Rough trajectory does not contain requested frames: "
                 f"{missing_rough[:3]}"
             )
-        selection_prior_source = "rough_optimized_frame_to_first"
+        selection_prior_source = "rough_frame_to_first"
     np.random.seed(42)
     torch.manual_seed(42)
     if torch.cuda.is_available():
@@ -676,6 +712,12 @@ def main() -> None:
                 f"{record['rotation_delta_from_selection_prior_deg']:.2f}deg"
             )
 
+    pose_graph_initial = initial_frame_to_first
+    pose_graph_initial_source = "sequential_RANSAC_chain"
+    if args.initialize_pose_graph_from_rough:
+        pose_graph_initial = [selection_poses[stem].copy() for stem in frames]
+        pose_graph_initial_source = "rough_trajectory"
+
     rough_prior_edges: list[Tuple[int, int, np.ndarray]] = []
     if args.rough_trajectory_npz is not None and args.rough_pose_graph_weight > 0:
         rough_prior_edges = [
@@ -688,7 +730,7 @@ def main() -> None:
             for source_index in range(len(frames) - 1)
         ]
     optimized_frame_to_first, pose_graph_stats = optimize_pose_graph(
-        initial_frame_to_first, edge_records, rough_prior_edges, args
+        pose_graph_initial, edge_records, rough_prior_edges, args
     )
     merged: o3d.geometry.PointCloud | None = None
     merge_input_points = 0
@@ -712,7 +754,7 @@ def main() -> None:
     np.savez_compressed(
         output_npz,
         frame_stems=np.asarray(frames),
-        initial_frame_to_first=np.asarray(initial_frame_to_first),
+        initial_frame_to_first=np.asarray(pose_graph_initial),
         optimized_frame_to_first=np.asarray(optimized_frame_to_first),
         pair_transforms_current_from_previous=np.asarray(adjacent_transforms),
         edge_indices=np.asarray([
@@ -730,6 +772,7 @@ def main() -> None:
         "merge_depth_source": args.merge_depth_dir,
         "vggt_pose_convention": "camera_to_global",
         "selection_prior_source": selection_prior_source,
+        "pose_graph_initial_source": pose_graph_initial_source,
         "prior_usage": (
             "The selection prior creates a scale-free Sampson gate and optional rough-pose "
             "3-D gate; its rotation plus median RGB-D translation initializes RANSAC selection."
