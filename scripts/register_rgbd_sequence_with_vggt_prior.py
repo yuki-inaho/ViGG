@@ -4,9 +4,9 @@
 The VGGT camera poses are used only as a relative-rotation / epipolar prior.
 Their translation magnitude is intentionally discarded for the epipolar gate;
 the metric translation is estimated from the aligned RGB-D correspondences.
-Each transform maps the previous RGB camera frame to the current RGB camera
-frame.  The optional merged PLY is consequently expressed in frame 0's RGB
-camera coordinate system.
+Adjacent transforms initialize a local pose graph, and quality-approved wider
+edges constrain its optimization.  The optional merged PLY is expressed in
+frame 0's RGB camera coordinate system.
 """
 
 from __future__ import annotations
@@ -41,14 +41,47 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="NPZ containing frame_stems and camera_to_global from VGGT.",
     )
+    parser.add_argument(
+        "--rough-trajectory-npz",
+        type=Path,
+        default=None,
+        help=(
+            "Optional prior registration NPZ. Its optimized_frame_to_first poses "
+            "become the stricter feature-selection prior."
+        ),
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--frame-count", type=int, default=30)
     parser.add_argument("--depth-scale", type=float, default=0.001)
+    parser.add_argument(
+        "--matching-depth-dir",
+        default="mapped_depth_dense",
+        help="Depth subdirectory used to lift LightGlue matches to 3-D.",
+    )
+    parser.add_argument(
+        "--merge-depth-dir",
+        default="mapped_depth",
+        help="Depth subdirectory used for the final point-cloud merge.",
+    )
     parser.add_argument(
         "--epipolar-threshold-px",
         type=float,
         default=2.0,
         help="Maximum square-root Sampson distance for the scale-free prior.",
+    )
+    parser.add_argument(
+        "--min-lightglue-score",
+        type=float,
+        default=0.0,
+        help="Discard LightGlue matches below this confidence score before geometry.",
+    )
+    parser.add_argument(
+        "--trajectory-3d-gate-m",
+        type=float,
+        default=None,
+        help=(
+            "Optional strict 3-D residual gate against the selection-prior transform."
+        ),
     )
     parser.add_argument(
         "--seed-residual-m",
@@ -64,6 +97,25 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--min-matches", type=int, default=12)
     parser.add_argument("--ransac-iterations", type=int, default=50000)
+    parser.add_argument("--min-ransac-inliers", type=int, default=20)
+    parser.add_argument("--max-median-residual-m", type=float, default=0.03)
+    parser.add_argument("--max-rotation-delta-deg", type=float, default=5.0)
+    parser.add_argument(
+        "--pose-graph-window",
+        type=int,
+        default=2,
+        help="Register frame pairs up to this index gap; gap>1 edges are optional constraints.",
+    )
+    parser.add_argument("--pose-graph-edge-prune-threshold", type=float, default=0.25)
+    parser.add_argument(
+        "--rough-pose-graph-weight",
+        type=float,
+        default=0.0,
+        help=(
+            "Information weight for adjacent rough-trajectory pose-graph constraints. "
+            "Zero disables them."
+        ),
+    )
     parser.add_argument("--merge-voxel-size", type=float, default=0.0025)
     parser.add_argument("--skip-merge", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -98,6 +150,23 @@ def load_vggt_poses(path: Path) -> Dict[str, np.ndarray]:
     return dict(zip(stems, poses))
 
 
+def load_rough_trajectory_poses(path: Path) -> Dict[str, np.ndarray]:
+    with np.load(path) as archive:
+        required = {"frame_stems", "optimized_frame_to_first"}
+        missing = required.difference(archive.files)
+        if missing:
+            raise KeyError(f"{path} is missing keys: {sorted(missing)}")
+        stems = [str(value) for value in archive["frame_stems"]]
+        poses = np.asarray(archive["optimized_frame_to_first"], dtype=np.float64)
+    if poses.shape != (len(stems), 4, 4):
+        raise ValueError(f"Unexpected optimized_frame_to_first shape {poses.shape} in {path}")
+    if len(stems) != len(set(stems)) or not np.isfinite(poses).all():
+        raise ValueError(f"Non-unique frame stems or non-finite trajectory in {path}")
+    if not np.allclose(poses[:, 3, :], np.array([0.0, 0.0, 0.0, 1.0]), atol=1e-5):
+        raise ValueError(f"optimized_frame_to_first poses in {path} are not homogeneous")
+    return dict(zip(stems, poses))
+
+
 def sorted_frames(session_dir: Path, frame_count: int) -> list[str]:
     rgb_dir = session_dir / "rgb"
     frames = sorted(path.name.removesuffix("_rgb.png") for path in rgb_dir.glob("*_rgb.png"))
@@ -108,16 +177,30 @@ def sorted_frames(session_dir: Path, frame_count: int) -> list[str]:
     return frames[:frame_count]
 
 
-def read_frame(session_dir: Path, stem: str) -> Tuple[np.ndarray, np.ndarray]:
+def read_frame(session_dir: Path, stem: str, depth_dir_name: str) -> Tuple[np.ndarray, np.ndarray]:
     rgb_path = session_dir / "rgb" / f"{stem}_rgb.png"
-    depth_path = session_dir / "mapped_depth_dense" / f"{stem}_depth.png"
+    depth_path = session_dir / depth_dir_name / f"{stem}_depth.png"
     bgr = cv2.imread(str(rgb_path), cv2.IMREAD_COLOR)
     depth = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
     if bgr is None or depth is None:
-        raise FileNotFoundError(f"Missing RGB or dense depth for {stem}")
+        raise FileNotFoundError(f"Missing RGB or {depth_dir_name} depth for {stem}")
     if depth.ndim != 2 or bgr.shape[:2] != depth.shape:
         raise ValueError(f"RGB/depth shape mismatch for {stem}: {bgr.shape} vs {depth.shape}")
     return bgr, depth
+
+
+def read_depth(session_dir: Path, stem: str, depth_dir_name: str,
+               expected_shape: Tuple[int, int]) -> np.ndarray:
+    depth_path = session_dir / depth_dir_name / f"{stem}_depth.png"
+    depth = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
+    if depth is None:
+        raise FileNotFoundError(f"Missing {depth_dir_name} depth for {stem}")
+    if depth.ndim != 2 or depth.shape != expected_shape:
+        raise ValueError(
+            f"Unexpected {depth_dir_name} depth shape for {stem}: "
+            f"{depth.shape} vs {expected_shape}"
+        )
+    return depth
 
 
 def skew(vector: np.ndarray) -> np.ndarray:
@@ -227,7 +310,9 @@ def translation_angle_degrees(vector_a: np.ndarray, vector_b: np.ndarray) -> flo
 
 def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndarray,
                   image1: np.ndarray, depth1: np.ndarray, intrinsics: np.ndarray,
-                  prior_1_from_0: np.ndarray, args: argparse.Namespace) -> Tuple[np.ndarray, Dict[str, Any]]:
+                  selection_prior_1_from_0: np.ndarray,
+                  vggt_prior_1_from_0: np.ndarray,
+                  args: argparse.Namespace) -> Tuple[np.ndarray, Dict[str, Any]]:
     with torch.inference_mode():
         keypoints0, keypoints1, scores = matcher.extract_and_match(image0, image1)
     pixels0 = keypoints0.detach().cpu().numpy().astype(np.float64)
@@ -236,14 +321,31 @@ def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndar
     points0, valid0 = lift_pixels(pixels0, depth0, intrinsics, args.depth_scale)
     points1, valid1 = lift_pixels(pixels1, depth1, intrinsics, args.depth_scale)
     depth_valid = valid0 & valid1
-    sampson = sampson_distance_px(pixels0, pixels1, prior_1_from_0, intrinsics)
-    epipolar = depth_valid & (np.sqrt(sampson) <= args.epipolar_threshold_px)
+    score_valid = match_scores >= args.min_lightglue_score
+    usable = depth_valid & score_valid
+    sampson = sampson_distance_px(
+        pixels0, pixels1, selection_prior_1_from_0, intrinsics
+    )
+    epipolar = usable & (np.sqrt(sampson) <= args.epipolar_threshold_px)
     if int(epipolar.sum()) < args.min_matches:
-        candidate = depth_valid
-        candidate_mode = "depth_only_fallback"
+        candidate = usable
+        candidate_mode = "score_and_depth_fallback"
     else:
         candidate = epipolar
-        candidate_mode = "VGGT_epipolar"
+        candidate_mode = "selection_prior_epipolar"
+    trajectory_residual = np.full(len(points0), np.nan, dtype=np.float64)
+    trajectory_consistent = candidate
+    if args.trajectory_3d_gate_m is not None:
+        trajectory_residual = np.linalg.norm(
+            apply_transform(points0, selection_prior_1_from_0) - points1, axis=1
+        )
+        gated = candidate & (trajectory_residual <= args.trajectory_3d_gate_m)
+        if int(gated.sum()) >= args.min_matches:
+            trajectory_consistent = gated
+            candidate = gated
+            candidate_mode += "_and_rough_3d"
+        else:
+            candidate_mode += "_rough_3d_fallback"
     if int(candidate.sum()) < 3:
         raise RuntimeError(
             f"Only {int(candidate.sum())} usable RGB-D matches remain; cannot estimate a rigid transform"
@@ -251,7 +353,7 @@ def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndar
 
     source = points0[candidate]
     target = points1[candidate]
-    rotation_prior = prior_1_from_0[:3, :3]
+    rotation_prior = selection_prior_1_from_0[:3, :3]
     metric_translation_seed = np.median(target - source @ rotation_prior.T, axis=0)
     seed_transform = np.eye(4, dtype=np.float64)
     seed_transform[:3, :3] = rotation_prior
@@ -279,22 +381,153 @@ def estimate_pair(matcher: LightGlueMatcher, image0: np.ndarray, depth0: np.ndar
     record: Dict[str, Any] = {
         "lightglue_matches": int(len(pixels0)),
         "depth_valid_matches": int(depth_valid.sum()),
+        "score_valid_matches": int(usable.sum()),
         "epipolar_matches": int(epipolar.sum()),
+        "trajectory_consistent_matches": int(trajectory_consistent.sum()),
         "candidate_matches": int(candidate.sum()),
         "seed_matches": int(seed_mask.sum()),
         "ransac_input_matches": int(len(ransac_source)),
         "ransac_inliers": int(ransac_inliers.sum()),
         "candidate_mode": candidate_mode,
         "ransac_mode": ransac_mode,
-        "median_sampson_px": float(np.median(np.sqrt(sampson[depth_valid]))),
+        "median_lightglue_score": float(np.median(match_scores)),
+        "median_sampson_px": float(np.median(np.sqrt(sampson[usable]))),
+        "median_trajectory_residual_m": (
+            None if args.trajectory_3d_gate_m is None or not np.any(epipolar) else
+            float(np.median(trajectory_residual[epipolar]))
+        ),
         "median_ransac_residual_m": float(np.median(residuals)),
-        "rotation_delta_from_vggt_deg": rotation_angle_degrees(transform[:3, :3], rotation_prior),
+        "rotation_delta_from_selection_prior_deg": rotation_angle_degrees(
+            transform[:3, :3], rotation_prior
+        ),
+        "translation_direction_delta_from_selection_prior_deg": translation_angle_degrees(
+            transform[:3, 3], selection_prior_1_from_0[:3, 3]
+        ),
+        "rotation_delta_from_vggt_deg": rotation_angle_degrees(
+            transform[:3, :3], vggt_prior_1_from_0[:3, :3]
+        ),
         "translation_direction_delta_from_vggt_deg": translation_angle_degrees(
-            transform[:3, 3], prior_1_from_0[:3, 3]
+            transform[:3, 3], vggt_prior_1_from_0[:3, 3]
         ),
         "translation_m": transform[:3, 3].tolist(),
     }
     return transform, record
+
+
+def assess_pair_quality(record: Dict[str, Any], args: argparse.Namespace) -> None:
+    reasons = []
+    if record["ransac_inliers"] < args.min_ransac_inliers:
+        reasons.append(
+            f"ransac_inliers<{args.min_ransac_inliers}"
+        )
+    if record["median_ransac_residual_m"] > args.max_median_residual_m:
+        reasons.append(
+            f"median_residual>{args.max_median_residual_m:g}m"
+        )
+    if record["rotation_delta_from_selection_prior_deg"] > args.max_rotation_delta_deg:
+        reasons.append(
+            f"rotation_delta>{args.max_rotation_delta_deg:g}deg"
+        )
+    record["quality_pass"] = not reasons
+    record["quality_reasons"] = reasons
+
+
+def edge_information_weight(record: Dict[str, Any], gap: int,
+                            args: argparse.Namespace) -> float:
+    inlier_factor = max(record["ransac_inliers"], 3) / max(args.min_ransac_inliers, 1)
+    residual_factor = args.ransac_threshold_m / max(
+        record["median_ransac_residual_m"], 0.001
+    )
+    weight = inlier_factor * float(np.clip(residual_factor, 0.25, 4.0))
+    if not record["quality_pass"]:
+        weight *= 0.1
+    if gap > 1:
+        weight *= 0.75
+    return float(np.clip(weight, 0.05, 100.0))
+
+
+def edge_pose_residual(frame_to_first: list[np.ndarray], edge: Dict[str, Any]) -> Tuple[float, float]:
+    source_index = edge["source_index"]
+    target_index = edge["target_index"]
+    predicted_target_from_source = (
+        np.linalg.inv(frame_to_first[target_index]) @ frame_to_first[source_index]
+    )
+    measured_target_from_source = edge["transform_target_from_source"]
+    rotation_error = rotation_angle_degrees(
+        predicted_target_from_source[:3, :3], measured_target_from_source[:3, :3]
+    )
+    translation_error = float(np.linalg.norm(
+        predicted_target_from_source[:3, 3] - measured_target_from_source[:3, 3]
+    ))
+    return rotation_error, translation_error
+
+
+def optimize_pose_graph(initial_frame_to_first: list[np.ndarray], edges: list[Dict[str, Any]],
+                        rough_prior_edges: list[Tuple[int, int, np.ndarray]],
+                        args: argparse.Namespace) -> Tuple[list[np.ndarray], Dict[str, Any]]:
+    pose_graph = o3d.pipelines.registration.PoseGraph()
+    for pose in initial_frame_to_first:
+        pose_graph.nodes.append(o3d.pipelines.registration.PoseGraphNode(pose))
+
+    included_edges = 0
+    optional_edges = 0
+    for edge in edges:
+        gap = edge["gap"]
+        include = gap == 1 or edge["quality_pass"]
+        edge["pose_graph_included"] = include
+        if not include:
+            continue
+        weight = edge_information_weight(edge, gap, args)
+        edge["pose_graph_information_weight"] = weight
+        pose_graph.edges.append(o3d.pipelines.registration.PoseGraphEdge(
+            edge["source_index"],
+            edge["target_index"],
+            edge["transform_target_from_source"],
+            np.eye(6, dtype=np.float64) * weight,
+            uncertain=gap > 1,
+        ))
+        included_edges += 1
+        optional_edges += int(gap > 1)
+
+    for source_index, target_index, transform in rough_prior_edges:
+        pose_graph.edges.append(o3d.pipelines.registration.PoseGraphEdge(
+            source_index,
+            target_index,
+            transform,
+            np.eye(6, dtype=np.float64) * args.rough_pose_graph_weight,
+            uncertain=False,
+        ))
+
+    option = o3d.pipelines.registration.GlobalOptimizationOption(
+        max_correspondence_distance=args.ransac_threshold_m,
+        edge_prune_threshold=args.pose_graph_edge_prune_threshold,
+        preference_loop_closure=1.0,
+        reference_node=0,
+    )
+    o3d.pipelines.registration.global_optimization(
+        pose_graph,
+        o3d.pipelines.registration.GlobalOptimizationLevenbergMarquardt(),
+        o3d.pipelines.registration.GlobalOptimizationConvergenceCriteria(),
+        option,
+    )
+    optimized = [np.asarray(node.pose, dtype=np.float64) for node in pose_graph.nodes]
+    if not np.isfinite(np.asarray(optimized)).all():
+        raise RuntimeError("Pose graph optimization produced non-finite poses")
+
+    for edge in edges:
+        before_r, before_t = edge_pose_residual(initial_frame_to_first, edge)
+        after_r, after_t = edge_pose_residual(optimized, edge)
+        edge["initial_pose_graph_rotation_residual_deg"] = before_r
+        edge["initial_pose_graph_translation_residual_m"] = before_t
+        edge["optimized_pose_graph_rotation_residual_deg"] = after_r
+        edge["optimized_pose_graph_translation_residual_m"] = after_t
+    return optimized, {
+        "included_edges": included_edges,
+        "included_optional_edges": optional_edges,
+        "rough_prior_edges": len(rough_prior_edges),
+        "rough_prior_edge_weight": args.rough_pose_graph_weight,
+        "total_candidate_edges": len(edges),
+    }
 
 
 def image_to_point_cloud(bgr: np.ndarray, depth: np.ndarray, intrinsics: np.ndarray,
@@ -330,6 +563,14 @@ def check_output_directory(output_dir: Path, overwrite: bool) -> None:
 
 def main() -> None:
     args = parse_args()
+    if args.pose_graph_window < 1:
+        raise ValueError("--pose-graph-window must be at least 1")
+    if not 0.0 <= args.min_lightglue_score <= 1.0:
+        raise ValueError("--min-lightglue-score must be in [0, 1]")
+    if args.trajectory_3d_gate_m is not None and args.trajectory_3d_gate_m <= 0:
+        raise ValueError("--trajectory-3d-gate-m must be positive")
+    if args.rough_pose_graph_weight < 0:
+        raise ValueError("--rough-pose-graph-weight must be non-negative")
     check_output_directory(args.output_dir, args.overwrite)
     intrinsics = load_intrinsics(args.session_dir)
     frames = sorted_frames(args.session_dir, args.frame_count)
@@ -337,78 +578,191 @@ def main() -> None:
     missing_prior = [stem for stem in frames if stem not in vggt_poses]
     if missing_prior:
         raise KeyError(f"VGGT pose file does not contain requested frames: {missing_prior[:3]}")
-    print(f"frames={len(frames)} device={args.device} merge_voxel_m={args.merge_voxel_size}")
+    if args.rough_trajectory_npz is None:
+        selection_poses = vggt_poses
+        selection_prior_source = "VGGT_camera_to_global"
+    else:
+        selection_poses = load_rough_trajectory_poses(args.rough_trajectory_npz)
+        missing_rough = [stem for stem in frames if stem not in selection_poses]
+        if missing_rough:
+            raise KeyError(
+                "Rough trajectory does not contain requested frames: "
+                f"{missing_rough[:3]}"
+            )
+        selection_prior_source = "rough_optimized_frame_to_first"
+    np.random.seed(42)
+    torch.manual_seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
+    cv2.setRNGSeed(42)
+    print(
+        f"frames={len(frames)} device={args.device} "
+        f"matching_depth={args.matching_depth_dir} merge_depth={args.merge_depth_dir} "
+        f"selection_prior={selection_prior_source} "
+        f"pose_graph_window={args.pose_graph_window} merge_voxel_m={args.merge_voxel_size}"
+    )
+    matching_frames = [
+        read_frame(args.session_dir, stem, args.matching_depth_dir) for stem in frames
+    ]
     matcher = LightGlueMatcher(device=args.device)
-    frame_to_first = [np.eye(4, dtype=np.float64)]
-    pair_transforms: list[np.ndarray] = []
-    pair_records: list[Dict[str, Any]] = []
+    initial_frame_to_first = [np.eye(4, dtype=np.float64)]
+    adjacent_transforms: list[np.ndarray] = []
+    edge_records: list[Dict[str, Any]] = []
+    failed_optional_edges: list[Dict[str, Any]] = []
 
-    first_image, first_depth = read_frame(args.session_dir, frames[0])
+    max_gap = min(args.pose_graph_window, len(frames) - 1)
+    for gap in range(1, max_gap + 1):
+        for source_index in range(0, len(frames) - gap):
+            target_index = source_index + gap
+            source_stem, target_stem = frames[source_index], frames[target_index]
+            source_image, source_depth = matching_frames[source_index]
+            target_image, target_depth = matching_frames[target_index]
+            selection_prior_target_from_source = (
+                np.linalg.inv(selection_poses[target_stem]) @ selection_poses[source_stem]
+            )
+            vggt_prior_target_from_source = (
+                np.linalg.inv(vggt_poses[target_stem]) @ vggt_poses[source_stem]
+            )
+            try:
+                transform, record = estimate_pair(
+                    matcher,
+                    source_image,
+                    source_depth,
+                    target_image,
+                    target_depth,
+                    intrinsics,
+                    selection_prior_target_from_source,
+                    vggt_prior_target_from_source,
+                    args,
+                )
+            except RuntimeError as error:
+                if gap == 1:
+                    raise RuntimeError(
+                        f"Required adjacent edge {source_stem} -> {target_stem} failed"
+                    ) from error
+                failed_optional_edges.append({
+                    "source_index": source_index,
+                    "target_index": target_index,
+                    "source_stem": source_stem,
+                    "target_stem": target_stem,
+                    "gap": gap,
+                    "error": str(error),
+                })
+                print(f"skip optional edge {source_index}->{target_index}: {error}")
+                continue
+            assess_pair_quality(record, args)
+            record.update({
+                "source_index": source_index,
+                "target_index": target_index,
+                "source_stem": source_stem,
+                "target_stem": target_stem,
+                "gap": gap,
+                "edge_type": "adjacent" if gap == 1 else "local_loop",
+                "transform_target_from_source": transform,
+            })
+            edge_records.append(record)
+            if gap == 1:
+                adjacent_transforms.append(transform)
+                initial_frame_to_first.append(
+                    initial_frame_to_first[-1] @ np.linalg.inv(transform)
+                )
+            quality = "PASS" if record["quality_pass"] else "WEAK"
+            print(
+                f"edge {source_index:02d}->{target_index:02d} gap={gap} {quality} "
+                f"LG={record['lightglue_matches']} epi={record['epipolar_matches']} "
+                f"RANSAC={record['ransac_inliers']}/{record['ransac_input_matches']} "
+                f"res={record['median_ransac_residual_m'] * 1000:.1f}mm "
+                f"selection_rot_delta="
+                f"{record['rotation_delta_from_selection_prior_deg']:.2f}deg"
+            )
+
+    rough_prior_edges: list[Tuple[int, int, np.ndarray]] = []
+    if args.rough_trajectory_npz is not None and args.rough_pose_graph_weight > 0:
+        rough_prior_edges = [
+            (
+                source_index,
+                source_index + 1,
+                np.linalg.inv(selection_poses[frames[source_index + 1]])
+                @ selection_poses[frames[source_index]],
+            )
+            for source_index in range(len(frames) - 1)
+        ]
+    optimized_frame_to_first, pose_graph_stats = optimize_pose_graph(
+        initial_frame_to_first, edge_records, rough_prior_edges, args
+    )
     merged: o3d.geometry.PointCloud | None = None
+    merge_input_points = 0
     if not args.skip_merge:
-        merged = image_to_point_cloud(first_image, first_depth, intrinsics, args.depth_scale)
-        merged = merged.voxel_down_sample(args.merge_voxel_size)
-
-    previous_image, previous_depth = first_image, first_depth
-    for index, stem in enumerate(frames[1:], start=1):
-        current_image, current_depth = read_frame(args.session_dir, stem)
-        prior_current_from_previous = np.linalg.inv(vggt_poses[stem]) @ vggt_poses[frames[index - 1]]
-        transform, record = estimate_pair(
-            matcher, previous_image, previous_depth, current_image, current_depth,
-            intrinsics, prior_current_from_previous, args
-        )
-        record["source_stem"] = frames[index - 1]
-        record["target_stem"] = stem
-        record["transform_current_from_previous"] = transform.tolist()
-        pair_transforms.append(transform)
-        pair_records.append(record)
-        frame_to_first.append(frame_to_first[-1] @ np.linalg.inv(transform))
-        print(
-            f"{index:02d}/{len(frames) - 1}: {record['source_stem']} -> {stem} "
-            f"LG={record['lightglue_matches']} epi={record['epipolar_matches']} "
-            f"seed={record['seed_matches']} RANSAC={record['ransac_inliers']}/"
-            f"{record['ransac_input_matches']} rot_delta={record['rotation_delta_from_vggt_deg']:.2f}deg"
-        )
-        if merged is not None:
-            cloud = image_to_point_cloud(current_image, current_depth, intrinsics, args.depth_scale)
-            cloud.transform(frame_to_first[-1])
-            merged += cloud
+        for index, stem in enumerate(frames):
+            image = matching_frames[index][0]
+            merge_depth = read_depth(
+                args.session_dir, stem, args.merge_depth_dir, image.shape[:2]
+            )
+            cloud = image_to_point_cloud(image, merge_depth, intrinsics, args.depth_scale)
+            merge_input_points += len(cloud.points)
+            cloud.transform(optimized_frame_to_first[index])
+            if merged is None:
+                merged = cloud
+            else:
+                merged += cloud
             merged = merged.voxel_down_sample(args.merge_voxel_size)
-        previous_image, previous_depth = current_image, current_depth
+            print(f"merge {index + 1:02d}/{len(frames)} points={len(merged.points)}")
 
-    output_npz = args.output_dir / "sequential_vggt_prior_registration.npz"
+    output_npz = args.output_dir / "pose_graph_vggt_prior_registration.npz"
     np.savez_compressed(
         output_npz,
         frame_stems=np.asarray(frames),
-        frame_to_first=np.asarray(frame_to_first),
-        pair_transforms_current_from_previous=np.asarray(pair_transforms),
+        initial_frame_to_first=np.asarray(initial_frame_to_first),
+        optimized_frame_to_first=np.asarray(optimized_frame_to_first),
+        pair_transforms_current_from_previous=np.asarray(adjacent_transforms),
+        edge_indices=np.asarray([
+            [edge["source_index"], edge["target_index"]] for edge in edge_records
+        ], dtype=np.int32),
+        edge_transforms_target_from_source=np.asarray([
+            edge["transform_target_from_source"] for edge in edge_records
+        ]),
         vggt_camera_to_global=np.asarray([vggt_poses[stem] for stem in frames]),
+        selection_prior_frame_to_first=np.asarray([selection_poses[stem] for stem in frames]),
     )
     summary: Dict[str, Any] = {
         "coordinate_frame": f"{frames[0]} RGB camera",
-        "depth_source": "mapped_depth_dense",
+        "matching_depth_source": args.matching_depth_dir,
+        "merge_depth_source": args.merge_depth_dir,
         "vggt_pose_convention": "camera_to_global",
+        "selection_prior_source": selection_prior_source,
         "prior_usage": (
-            "Relative VGGT rotation/translation direction creates a scale-free Sampson gate; "
-            "the VGGT rotation plus median RGB-D translation initializes RANSAC selection."
+            "The selection prior creates a scale-free Sampson gate and optional rough-pose "
+            "3-D gate; its rotation plus median RGB-D translation initializes RANSAC selection."
         ),
         "intrinsics": intrinsics,
         "settings": vars(args),
         "frames": frames,
-        "pairs": pair_records,
+        "pose_graph": pose_graph_stats,
+        "edges": edge_records,
+        "failed_optional_edges": failed_optional_edges,
         "outputs": {"poses": str(output_npz)},
     }
     if merged is not None:
-        merged_path = args.output_dir / f"registered_sequential_{len(frames)}_frames_voxel_{args.merge_voxel_size:g}m.ply"
-        o3d.io.write_point_cloud(str(merged_path), merged, write_ascii=False, compressed=True)
+        merged_path = args.output_dir / (
+            f"registered_pose_graph_{len(frames)}_frames_{args.merge_depth_dir}_"
+            f"voxel_{args.merge_voxel_size:g}m.ply"
+        )
+        if not o3d.io.write_point_cloud(
+            str(merged_path), merged, write_ascii=False, compressed=True
+        ):
+            raise RuntimeError(f"Failed to write {merged_path}")
         summary["outputs"]["merged_point_cloud"] = str(merged_path)
         summary["merged_point_count"] = len(merged.points)
+        summary["merge_input_points"] = merge_input_points
     summary_path = args.output_dir / "registration_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, default=json_default), encoding="utf-8")
     print(f"wrote {output_npz}")
     print(f"wrote {summary_path}")
     if merged is not None:
-        print(f"merged_points={len(merged.points)}")
+        print(
+            f"merge_input_points={merge_input_points} "
+            f"merged_points={len(merged.points)}"
+        )
 
 
 if __name__ == "__main__":

@@ -62,10 +62,12 @@ do not fail merely because this optional checkpoint is absent.
 
 ## Thirty-frame VGGT-prior run
 
-The executable consumes unmasked `rgb/` and `mapped_depth_dense/` images plus
-the existing VGGT `camera_to_global` pose NPZ.  It processes pairs sequentially
-(`0→1`, `1→2`, …), and merges every newly registered RGB-D cloud into frame 0's
-RGB camera coordinate system at a 2.5 mm voxel size.
+The executable consumes unmasked RGB-D images plus an existing VGGT
+`camera_to_global` pose NPZ.  Dense mapped depth is used to recover more metric
+LightGlue correspondences, while non-dilated mapped depth is used for the final
+geometry so that dilation does not thicken object boundaries.  Adjacent pairs
+initialize the trajectory; quality-approved gap-2 edges constrain a local pose
+graph before all clouds are merged into frame 0's RGB camera coordinate system.
 
 ```sh
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 .venv-cu118/bin/python \
@@ -73,7 +75,11 @@ OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 .venv-cu118/bin/python \
   --session-dir "$SESSION_DIR" \
   --vggt-pose-npz "$VGGT_POSE_NPZ" \
   --output-dir "$OUTPUT_DIR" \
-  --frame-count 30
+  --frame-count 30 \
+  --matching-depth-dir mapped_depth_dense \
+  --merge-depth-dir mapped_depth \
+  --pose-graph-window 2 \
+  --merge-voxel-size 0.0025
 ```
 
 Set `SESSION_DIR`, `VGGT_POSE_NPZ`, and `OUTPUT_DIR` to local paths outside
@@ -82,6 +88,51 @@ or generated point clouds.
 
 For a new output directory, no extra flag is needed.  Pass `--overwrite` only
 when deliberately replacing files in an existing output directory.
+
+## Strict second pass from a rough trajectory
+
+When an initial run already gives a visually plausible trajectory, run the
+same sequence a second time with that run's pose NPZ as a *selection prior*.
+This does not reuse its merged cloud: it re-detects and re-matches features,
+then fits every accepted RGB-D edge again.  It is useful for rejecting
+repeated-texture or motion-boundary correspondences that were permissible in
+the first pass.
+
+```sh
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 .venv-cu118/bin/python \
+  scripts/register_rgbd_sequence_with_vggt_prior.py \
+  --session-dir "$SESSION_DIR" \
+  --vggt-pose-npz "$VGGT_POSE_NPZ" \
+  --rough-trajectory-npz "$FIRST_PASS_OUTPUT/pose_graph_vggt_prior_registration.npz" \
+  --output-dir "$SECOND_PASS_OUTPUT" \
+  --frame-count 100 \
+  --min-lightglue-score 0.6 \
+  --epipolar-threshold-px 1.0 \
+  --trajectory-3d-gate-m 0.05 \
+  --seed-residual-m 0.03 \
+  --ransac-threshold-m 0.02 \
+  --min-ransac-inliers 30 \
+  --max-median-residual-m 0.02 \
+  --max-rotation-delta-deg 2.0 \
+  --pose-graph-window 2 \
+  --rough-pose-graph-weight 1.0 \
+  --merge-voxel-size 0.0025
+```
+
+`--min-lightglue-score` removes low-confidence learned matches before any
+geometry.  `--epipolar-threshold-px` is a scale-free, rotation-and-direction
+test; `--trajectory-3d-gate-m` additionally rejects depth-backed matches that
+are farther than the stated metric distance from the rough transform.
+`--ransac-threshold-m` is deliberately tighter than the first pass.
+
+The rough trajectory is still not treated as ground truth.  With
+`--rough-pose-graph-weight 1.0`, its adjacent relative poses are added as
+low-information pose-graph constraints alongside the re-estimated RGB-D
+edges.  This preserves the coarse global shape while the stricter visual and
+metric correspondences refine it.  Use `0` to disable that stabilization.
+Compare `optimized_pose_graph_*_residual_*` and the per-edge match counts in
+`registration_summary.json`; a lower local residual alone is not sufficient
+if the optimized trajectory departs implausibly from the rough one.
 
 ### Prior and metric estimation
 
@@ -95,11 +146,20 @@ matches, allowing a median metric translation seed with the VGGT rotation.  A
 This is intentional: Open3D's correspondence RANSAC accepts no initial pose.
 The prior therefore controls both the scale-free correspondence gate and the
 RANSAC input selection, while RGB-D determines the final metric translation.
+For a strict second pass, the first-pass trajectory replaces VGGT only for
+selection; the original VGGT poses remain recorded for comparison.
+
+By default an edge passes the pose-graph quality gate when it has at least 20
+RANSAC inliers, no more than 30 mm median 3-D residual, and no more than 5
+degrees rotation difference from the VGGT prior.  Adjacent edges are retained
+at reduced information weight when weak so the graph stays connected; weak
+gap-2 edges are excluded.  The JSON summary records every decision.
 
 Outputs are:
 
-- `sequential_vggt_prior_registration.npz`: per-frame transforms to frame 0
-  and all adjacent pair transforms;
+- `pose_graph_vggt_prior_registration.npz`: initial and optimized per-frame
+  transforms, adjacent transforms, and all successful edge measurements;
 - `registration_summary.json`: correspondence/inlier and prior-deviation
-  statistics for every pair;
-- `registered_sequential_30_frames_voxel_0.0025m.ply`: colored merged cloud.
+  statistics, quality decisions, and pose-graph residuals for every edge;
+- `registered_pose_graph_30_frames_mapped_depth_voxel_0.0025m.ply`: colored
+  unmasked cloud generated from non-dilated mapped depth.
